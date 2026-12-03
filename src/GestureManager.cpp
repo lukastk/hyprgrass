@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <ranges>
 #include <vector>
 
 constexpr int RESIZE_BORDER_GAP_INCREMENT = 10;
@@ -91,21 +90,20 @@ GestureManager::~GestureManager() {
     wl_event_source_remove(this->holdTimer);
 }
 
-FindGestureResult GestureManager::findCompletedGesture(const CompletedGestureEvent& gev) const {
-    return this->findGestureBind(gev.to_string(), GestureEventType::COMPLETED);
-}
-FindGestureResult GestureManager::handleCompletedGesture(const CompletedGestureEvent& gev) {
-    return this->handleGestureBind(gev.to_string(), GestureEventType::COMPLETED);
+FindGestureResult GestureManager::handleCompletedGesture(const CompletedGestureEvent& gev, const FoundGestures& found) {
+    return this->handleGestureBind(gev.to_string(), GestureEventType::COMPLETED, found);
 }
 
-bool GestureManager::handleDragGesture(const DragGestureEvent& gev) {
+bool GestureManager::handleDragGesture(const DragGestureEvent& gev, const FoundGestures& found) {
     static auto const RESIZE_LONG_PRESS = g_config->resizeOnBorder;
 
     static auto PBORDERSIZE       = CConfigValue<Config::INTEGER>("general:border_size");
     static auto PBORDERGRABEXTEND = CConfigValue<Config::INTEGER>("general:extend_border_grab_area");
     static auto PGAPSINDATA       = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
 
-    LOG(Log::DEBUG, "[hyprgrass] Drag gesture begin: {}", gev.to_string());
+    const auto bind = gev.to_string();
+
+    LOG(Log::DEBUG, "[hyprgrass] Drag gesture begin: {}", bind);
 
     switch (gev.type) {
         case GestureType::SWIPE:
@@ -114,8 +112,9 @@ bool GestureManager::handleDragGesture(const DragGestureEvent& gev) {
 
         case GestureType::LONG_PRESS:
             if (g_pSessionLockManager->isSessionLocked()) {
-                return this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_BEGIN) !=
-                       FindGestureResult::NONE;
+                return this->handleGestureBind(
+                           bind, GestureEventType::DRAG_BEGIN, found
+                       ) != FindGestureResult::NONE;
             }
 
             if (RESIZE_LONG_PRESS->value() && gev.finger_count == 1) {
@@ -164,13 +163,17 @@ bool GestureManager::handleDragGesture(const DragGestureEvent& gev) {
             if (this->trackpadGestureBegin(gev))
                 return true;
 
-            return this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_BEGIN) != FindGestureResult::NONE;
+            return this->handleGestureBind(
+                       bind, GestureEventType::DRAG_BEGIN, found
+                   ) != FindGestureResult::NONE;
 
         case GestureType::PINCH:
             if (this->trackpadGestureBegin(gev))
                 return true;
 
-            return this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_BEGIN) != FindGestureResult::NONE;
+            return this->handleGestureBind(
+                       bind, GestureEventType::DRAG_BEGIN, found
+                   ) != FindGestureResult::NONE;
             break;
         case GestureType::TAP:
             // tap does not trigger drag
@@ -180,38 +183,17 @@ bool GestureManager::handleDragGesture(const DragGestureEvent& gev) {
     return false;
 }
 
-// Adapt new hyprland keybind type back to the old one (hacky compat for now)
-static std::vector<SP<SKeybind>> keybindsToSKeybinds() {
-    std::vector<SP<SKeybind>> binds;
-    for (const auto& k : Keybinds::mgr()->registry().binds())
-        binds.emplace_back(
-            makeShared<SKeybind>(SKeybind{
-                .key          = k->metadata().displayKey,
-                .handler      = k->metadata().handler,
-                .arg          = k->metadata().argument,
-                .displayKey   = k->metadata().displayKey,
-                .mouse        = k->hasFlag(Keybinds::BIND_FLAG_MOUSE),
-                .locked       = k->hasFlag(Keybinds::BIND_FLAG_LOCKED),
-                .nonConsuming = k->hasFlag(Keybinds::BIND_FLAG_NON_CONSUMING),
-                .modmask      = static_cast<uint32_t>(k->modifierMask()),
-            })
-        );
-    return binds;
-}
-
-FindGestureResult GestureManager::findGestureBind(std::string bind, GestureEventType type) const {
+FoundGestures GestureManager::findGestureBind(const std::string& bind) const {
     LOG(Log::DEBUG, "[hyprgrass] Looking for binds matching: {}", bind);
 
-    auto result = FindGestureResult::NONE;
+    FoundGestures found{.status = FindGestureResult::NONE};
 
-    auto allBinds   = std::ranges::views::join(std::array{keybindsToSKeybinds(), this->internalBinds});
     const auto MODS = static_cast<uint32_t>(g_pInputManager->getModsFromAllKBs());
 
-    for (const auto& k : allBinds) {
-        if (k->key != bind)
-            continue;
+    for (size_t i = 0; i < this->internalBinds.size(); ++i) {
+        const auto& k = this->internalBinds[i];
 
-        if (k->handler == "pass")
+        if (k->key != bind)
             continue;
 
         if (k->locked != g_pSessionLockManager->isSessionLocked())
@@ -220,41 +202,35 @@ FindGestureResult GestureManager::findGestureBind(std::string bind, GestureEvent
         if (k->modmask != MODS)
             continue;
 
-        if (k->nonConsuming) {
-            result = FindGestureResult::NON_CONSUMING;
-            continue;
-        }
-
-        return FindGestureResult::FOUND;
+        found.id.push_back(static_cast<int>(i));
+        found.status =
+            std::max(found.status, k->nonConsuming ? FindGestureResult::NON_CONSUMING : FindGestureResult::FOUND);
     }
-    return result;
+
+    return found;
 }
 
 // bind is the name of the gesture event.
 // pressed only matters for mouse binds: only start of drag gestures should set it to true
-FindGestureResult GestureManager::handleGestureBind(std::string bind, GestureEventType type) {
-    auto found = FindGestureResult::NONE;
-    LOG(Log::DEBUG, "[hyprgrass] Looking for binds matching: {}", bind);
+FindGestureResult
+GestureManager::handleGestureBind(const std::string& bind, GestureEventType type, const FoundGestures& found) {
+    auto result = FindGestureResult::NONE;
 
-    auto allBinds   = std::ranges::views::join(std::array{keybindsToSKeybinds(), this->internalBinds});
-    const auto MODS = static_cast<uint32_t>(g_pInputManager->getModsFromAllKBs());
-
-    for (const auto& k : allBinds) {
-        if (k->key != bind)
+    for (const int id : found.id) {
+        // Binds may have changed between finding them and executing them.
+        if (id < 0 || static_cast<size_t>(id) >= this->internalBinds.size()) {
+            LOG(Log::ERR, "[hyprgrass] Invalid bind index {} for gesture {}", id, bind);
             continue;
+        }
 
-        if (k->handler == "pass")
+        const auto& k = this->internalBinds[id];
+        if (k->key != bind) {
+            LOG(Log::ERR, "[hyprgrass] Bind at index {} no longer matches gesture {}", id, bind);
             continue;
+        }
 
-        if (k->locked != g_pSessionLockManager->isSessionLocked())
-            continue;
-
-        if (k->modmask != MODS)
-            continue;
-
-        // Should never happen, as we check in the ConfigManager, but oh well
-        if (k->handler != "__lua" || !k->luaFn.state()) {
-            LOG(Log::ERR, "Invalid handler in a keybind! (handler {} is not a lua function)", k->handler);
+        if (!k->luaFn.state()) {
+            LOG(Log::ERR, "Invalid lua state in a hyprgrass.bind! {}", bind);
             continue;
         }
 
@@ -270,8 +246,8 @@ FindGestureResult GestureManager::handleGestureBind(std::string bind, GestureEve
                     );
                     if (!res)
                         LOG(Log::ERR, "[hyprgrass] error from keybind lua dispatcher: {}", res.error());
-                    found =
-                        std::max(found, k->nonConsuming ? FindGestureResult::NON_CONSUMING : FindGestureResult::FOUND);
+                    result =
+                        std::max(result, k->nonConsuming ? FindGestureResult::NON_CONSUMING : FindGestureResult::FOUND);
                 }
                 break;
 
@@ -294,12 +270,13 @@ FindGestureResult GestureManager::handleGestureBind(std::string bind, GestureEve
 
                 Config::Actions::state()->m_passPressed = -1;
 
-                found = std::max(found, k->nonConsuming ? FindGestureResult::NON_CONSUMING : FindGestureResult::FOUND);
+                result =
+                    std::max(result, k->nonConsuming ? FindGestureResult::NON_CONSUMING : FindGestureResult::FOUND);
             }
         }
     }
 
-    return found;
+    return result;
 }
 
 void GestureManager::handleCancelledGesture() {
@@ -347,9 +324,13 @@ void GestureManager::dragGestureUpdate(const wf::touch::gesture_event_t& ev) {
     }
 }
 
-void GestureManager::handleDragGestureEnd(const DragGestureEvent& gev) {
+void GestureManager::handleDragGestureEnd(const DragGestureEvent& gev, const FoundGestures& found) {
+    const auto bind = gev.to_string();
+
     if (g_pSessionLockManager->isSessionLocked()) {
-        this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_END);
+        this->handleGestureBind(
+            bind, GestureEventType::DRAG_END, found
+        );
         return;
     }
 
@@ -358,7 +339,7 @@ void GestureManager::handleDragGestureEnd(const DragGestureEvent& gev) {
         return;
     }
 
-    LOG(Log::DEBUG, "[hyprgrass] Drag gesture ended: {}", gev.to_string());
+    LOG(Log::DEBUG, "[hyprgrass] Drag gesture ended: {}", bind);
     switch (gev.type) {
         case GestureType::SWIPE:
             if (this->workspaceSwipeActive) {
@@ -376,7 +357,9 @@ void GestureManager::handleDragGestureEnd(const DragGestureEvent& gev) {
 
             // longpress already triggered CompletedGesture on timeout
             if (this->mouseBindActive) {
-                this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_END);
+                this->handleGestureBind(
+                    bind, GestureEventType::DRAG_END, found
+                );
             }
 
             return;
@@ -386,7 +369,9 @@ void GestureManager::handleDragGestureEnd(const DragGestureEvent& gev) {
             }
             break;
         case GestureType::PINCH:
-            this->handleGestureBind(gev.to_string(), GestureEventType::DRAG_END);
+            this->handleGestureBind(
+                bind, GestureEventType::DRAG_END, found
+            );
             return;
         case GestureType::TAP:
             // tap does not trigger drag
@@ -667,7 +652,7 @@ bool GestureManager::onTouchMove(ITouch::SMotionEvent ev) {
         .pos    = pos,
     };
 
-    const bool block = IGestureManager::onTouchMove(gesture_event) != FindGestureResult::NONE;
+    const bool block = IGestureManager::onTouchMove(gesture_event);
     return this->holdTouchMove(ev, block);
 }
 
